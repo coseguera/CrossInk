@@ -8,6 +8,7 @@
 #include <MemoryBudget.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 
 #include "ClipSelectionPaging.h"
@@ -338,6 +339,7 @@ void ClipSelectionActivity::loop() {
     }
   } else if (mappedInput.isScreenTouchLongPress(touchX, touchY, TOUCH_CLIP_HOLD_MS) &&
              selectWordAtPoint(touchX, touchY)) {
+    lineSelection = false;
     if (startMarkIdx == -1) startMarkIdx = cursorIdx;
     touchDragSelecting = true;
     touchDragHasMoved = false;
@@ -349,26 +351,41 @@ void ClipSelectionActivity::loop() {
   }
 
   if (mappedInput.wasScreenTapped(touchX, touchY) && selectWordAtPoint(touchX, touchY)) {
+    lineSelection = false;
     confirmSelection();
     return;
   }
 
-  buttonNavigator.onRelease({Button::Left}, [this, &moveCursor] {
-    if (cursorIdx > 0) moveCursor(cursorIdx - 1);
-  });
-  buttonNavigator.onContinuous({Button::Left}, [this, &moveCursor] {
-    if (cursorIdx > 0) moveCursor(cursorIdx - 1);
-  });
-  buttonNavigator.onRelease({Button::Right}, [this, total, &moveCursor] {
-    if (cursorIdx + 1 < total) moveCursor(cursorIdx + 1);
-  });
-  buttonNavigator.onContinuous({Button::Right}, [this, total, &moveCursor] {
-    if (cursorIdx + 1 < total) moveCursor(cursorIdx + 1);
-  });
-  buttonNavigator.onRelease({Button::Down}, [this, &moveCursor] { moveCursor(lineEndForward(cursorIdx)); });
-  buttonNavigator.onContinuous({Button::Down}, [this, &moveCursor] { moveCursor(lineEndForward(cursorIdx)); });
-  buttonNavigator.onRelease({Button::Up}, [this, &moveCursor] { moveCursor(lineEndBackward(cursorIdx)); });
-  buttonNavigator.onContinuous({Button::Up}, [this, &moveCursor] { moveCursor(lineEndBackward(cursorIdx)); });
+  if (lineSelection) {
+    static constexpr int LINES_PER_SMALL_STEP = 1;
+    static constexpr int LINES_PER_BIG_STEP = 5;
+    const auto stepLines = [this, &moveCursor](const int delta) { moveCursor(moveLines(cursorIdx, delta)); };
+    buttonNavigator.onRelease({Button::Left}, [&stepLines] { stepLines(-LINES_PER_SMALL_STEP); });
+    buttonNavigator.onContinuous({Button::Left}, [&stepLines] { stepLines(-LINES_PER_SMALL_STEP); });
+    buttonNavigator.onRelease({Button::Right}, [&stepLines] { stepLines(LINES_PER_SMALL_STEP); });
+    buttonNavigator.onContinuous({Button::Right}, [&stepLines] { stepLines(LINES_PER_SMALL_STEP); });
+    buttonNavigator.onRelease({Button::Up}, [&stepLines] { stepLines(-LINES_PER_BIG_STEP); });
+    buttonNavigator.onContinuous({Button::Up}, [&stepLines] { stepLines(-LINES_PER_BIG_STEP); });
+    buttonNavigator.onRelease({Button::Down}, [&stepLines] { stepLines(LINES_PER_BIG_STEP); });
+    buttonNavigator.onContinuous({Button::Down}, [&stepLines] { stepLines(LINES_PER_BIG_STEP); });
+  } else {
+    buttonNavigator.onRelease({Button::Left}, [this, &moveCursor] {
+      if (cursorIdx > 0) moveCursor(cursorIdx - 1);
+    });
+    buttonNavigator.onContinuous({Button::Left}, [this, &moveCursor] {
+      if (cursorIdx > 0) moveCursor(cursorIdx - 1);
+    });
+    buttonNavigator.onRelease({Button::Right}, [this, total, &moveCursor] {
+      if (cursorIdx + 1 < total) moveCursor(cursorIdx + 1);
+    });
+    buttonNavigator.onContinuous({Button::Right}, [this, total, &moveCursor] {
+      if (cursorIdx + 1 < total) moveCursor(cursorIdx + 1);
+    });
+    buttonNavigator.onRelease({Button::Down}, [this, &moveCursor] { moveCursor(lineEndForward(cursorIdx)); });
+    buttonNavigator.onContinuous({Button::Down}, [this, &moveCursor] { moveCursor(lineEndForward(cursorIdx)); });
+    buttonNavigator.onRelease({Button::Up}, [this, &moveCursor] { moveCursor(lineEndBackward(cursorIdx)); });
+    buttonNavigator.onContinuous({Button::Up}, [this, &moveCursor] { moveCursor(lineEndBackward(cursorIdx)); });
+  }
 
   if (mappedInput.wasReleased(Button::Confirm)) {
     confirmSelection();
@@ -445,8 +462,9 @@ void ClipSelectionActivity::confirmSelection() {
     return;
   }
 
-  const int from = std::min(startMarkIdx, cursorIdx);
-  const int to = std::max(startMarkIdx, cursorIdx);
+  int from = 0;
+  int to = 0;
+  selectionBounds(from, to);
   const uint16_t tableSelection = tableSelectionForRange(from, to);
   if (!hasTextBuildMemory(from, to, tableSelection)) {
     textBuildMemoryError = true;
@@ -560,8 +578,9 @@ void ClipSelectionActivity::render(RenderLock&&) {
   }
 
   const auto confirmLabel = startMarkIdx == -1 ? tr(STR_SELECT) : tr(STR_DONE);
-  const auto labels =
-      mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), confirmLabel, tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
+  const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), confirmLabel,
+                                            lineSelection ? tr(STR_DIR_UP) : tr(STR_DIR_LEFT),
+                                            lineSelection ? tr(STR_DIR_DOWN) : tr(STR_DIR_RIGHT));
   if (!mappedInput.hasTouchHardware() && !pageUsesButtonHintBand(renderer)) {
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   }
@@ -668,9 +687,16 @@ void ClipSelectionActivity::drawHighlights() {
   static constexpr ClipWordStyle initialCursorStyle{ClipWordStyle::FILL | ClipWordStyle::BORDER};
   static constexpr ClipWordStyle selectedCursorStyle{ClipWordStyle::BORDER};
 
+  int from = -1;
+  int to = -1;
   if (startMarkIdx != -1) {
-    const int from = std::min(startMarkIdx, cursorIdx);
-    const int to = std::max(startMarkIdx, cursorIdx);
+    selectionBounds(from, to);
+  } else if (lineSelection) {
+    // Before the first endpoint, the whole cursor line is the preview.
+    from = lineFirst(cursorIdx);
+    to = lineLast(cursorIdx);
+  }
+  if (from != -1) {
     const uint16_t tableSelection = tableSelectionForRange(from, to);
     ClippingHighlightGeometry::WordRect previousRect;
     uint16_t previousTableSelection = UINT16_MAX;
@@ -697,6 +723,24 @@ void ClipSelectionActivity::drawHighlights() {
         hasPreviousRect = false;
       }
     }
+  }
+
+  if (lineSelection) {
+    // Outline the active line once a range exists so its moving end stays visible.
+    if (startMarkIdx == -1) return;
+    int left = INT_MAX, top = INT_MAX, right = INT_MIN, bottom = INT_MIN;
+    for (int i = lineFirst(cursorIdx), last = lineLast(cursorIdx); i <= last; ++i) {
+      const WordRef& word = wordStore.words[readingOrder[i]];
+      if (word.pageIdx != currentDisplayPage) continue;
+      const auto rect = wordHighlightRect(word);
+      if (rect.width <= 0) continue;
+      left = std::min(left, rect.x);
+      top = std::min(top, rect.y);
+      right = std::max(right, rect.x + rect.width);
+      bottom = std::max(bottom, rect.y + rect.height);
+    }
+    if (left < right) applyHighlightStyle({0, left, top, right - left, bottom - top}, selectedCursorStyle);
+    return;
   }
 
   const WordRef& cursorWord = wordStore.words[readingOrder[cursorIdx]];
@@ -736,4 +780,54 @@ int ClipSelectionActivity::lineEndBackward(const int orderIdx) const {
     first = i;
   }
   return first;
+}
+
+int ClipSelectionActivity::lineFirst(const int orderIdx) const {
+  const auto& words = wordStore.words;
+  const WordRef& current = words[readingOrder[orderIdx]];
+  int first = orderIdx;
+  while (first > 0) {
+    const WordRef& word = words[readingOrder[first - 1]];
+    if (word.pageIdx != current.pageIdx || word.y != current.y) break;
+    --first;
+  }
+  return first;
+}
+
+int ClipSelectionActivity::lineLast(const int orderIdx) const {
+  const auto& words = wordStore.words;
+  const WordRef& current = words[readingOrder[orderIdx]];
+  const int total = static_cast<int>(readingOrderSize);
+  int last = orderIdx;
+  while (last + 1 < total) {
+    const WordRef& word = words[readingOrder[last + 1]];
+    if (word.pageIdx != current.pageIdx || word.y != current.y) break;
+    ++last;
+  }
+  return last;
+}
+
+int ClipSelectionActivity::moveLines(const int orderIdx, const int delta) const {
+  // Stops at the first or last loaded line instead of wrapping.
+  int idx = lineFirst(orderIdx);
+  const int total = static_cast<int>(readingOrderSize);
+  for (int step = 0; step < delta; ++step) {
+    const int next = lineLast(idx) + 1;
+    if (next >= total) break;
+    idx = next;
+  }
+  for (int step = 0; step > delta; --step) {
+    if (idx == 0) break;
+    idx = lineFirst(idx - 1);
+  }
+  return idx;
+}
+
+void ClipSelectionActivity::selectionBounds(int& from, int& to) const {
+  from = std::min(startMarkIdx, cursorIdx);
+  to = std::max(startMarkIdx, cursorIdx);
+  if (lineSelection) {
+    from = lineFirst(from);
+    to = lineLast(to);
+  }
 }

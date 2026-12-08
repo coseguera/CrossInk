@@ -64,6 +64,9 @@ class ClipSelectionActivity final : public Activity {
   bool needsPageSwitch = false;
   bool hasSavedBuffer = false;
   bool usingFallbackFont = false;
+  // Button selection moves by whole lines and saves complete lines. Touch
+  // selection switches this off and keeps word-level precision.
+  bool lineSelection = true;
   bool touchDragSelecting = false;
   bool touchDragHasMoved = false;
   int touchDragStartX = 0;
@@ -100,4 +103,8 @@ class ClipSelectionActivity final : public Activity {
   bool finishDictionarySelection();
   int lineEndForward(int orderIdx) const;
   int lineEndBackward(int orderIdx) const;
+  int lineFirst(int orderIdx) const;
+  int lineLast(int orderIdx) const;
+  int moveLines(int orderIdx, int delta) const;
+  void selectionBounds(int& from, int& to) const;
 };
